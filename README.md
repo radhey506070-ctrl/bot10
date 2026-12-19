@@ -1,30 +1,37 @@
-# Upstox Volume Screener (15m): dry volume -> opening spike
+# Volume Scanner (Upstox 15m): dry volume -> opening spike
 
-Finds Nifty 500 / F&O stocks where
-1. today's first 15m candle (09:15-09:30) has turnover >= 20 Cr
-2. the previous 2 sessions were DRY on the 15m chart (flat, near-zero volume vs the 10 sessions before them)
-3. the opening candle volume is >= 5x the biggest 15m candle of those dry sessions
+Zone-Scanner style page, hosted on GitHub Pages. All settings are changed **on the page** (Settings button) and apply instantly.
 
-Results are published as a mobile-friendly page on GitHub Pages (each stock links to its TradingView chart).
+Logic:
+1. Opening 15m candle (09:15-09:30) turnover >= X Cr (default 20)
+2. Previous N sessions DRY on 15m (default N = 2): each day's avg volume <= 0.5 x baseline avg and its biggest candle <= 0.6 x baseline peak (baseline = the 10 sessions before the dry days)
+3. Opening volume >= 5 x the biggest 15m candle of the dry days
 
-## Setup (new repo, e.g. `volume-screener`)
-1. Add these files with the exact paths:
-   - `upstox_screener.py`, `screener.py`, `requirements.txt`, `README.md`
-   - `.github/workflows/upstox-volume.yml`
-2. Settings -> Pages -> Build and deployment -> Source: **GitHub Actions**
-   (Free GitHub plan: Pages works only for a PUBLIC repo.)
-3. Settings -> Secrets and variables -> Actions -> New repository secret: `UPSTOX_TOKEN`
+Page features: Matches / Near miss, sort (Turnover / Spike / Dryness), All / F&O / Nifty 500, Watchlist (star), Alerts (browser notification + beep), Settings (saved in your browser).
+
+## Files (all in the repo root, except the workflow)
+- `upstox_screener.py`  - backend: fetches Upstox candles, writes `site/data.json`
+- `frontend.py`         - the page (HTML/JS) that `upstox_screener.py` publishes
+- `screener.py`         - shared logic/helpers
+- `requirements.txt`
+- `.github/workflows/upstox-volume.yml` - runs every 15 min, 09:30-16:15 IST, Mon-Fri
+
+## Setup
+1. Pages: Settings -> Pages -> Source: **GitHub Actions** (free plan: repo must be public)
+2. Secret: Settings -> Secrets and variables -> Actions -> `UPSTOX_TOKEN`
    (optional: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`)
-4. Actions -> Upstox Volume Screener -> Run workflow
-   (use date = `latest` when the market is closed)
-5. It then runs Mon-Fri at 09:50 IST. Page: https://<your-user>.github.io/<repo>/
+3. Actions -> Upstox Volume Screener -> Run workflow
+4. Open https://<user>.github.io/<repo>/
+
+## How the settings work
+The backend sends raw numbers for every stock whose opening turnover is above a **data floor** (default 5 Cr,
+workflow input `floor_cr`). The page does the filtering in your browser, so changing turnover / dry days / ratios /
+spike needs no re-run. You cannot set "Min turnover" below the data floor.
+The values given to the workflow (`min_turnover_cr`, `dry_days`, ...) are only the page defaults + the rules for Telegram alerts.
 
 ## Notes
-- The Upstox access token expires daily; update the secret each morning, or the run fails with "token rejected".
-  The read-only Analytics Token may not be accepted for intraday candles; if so, use the normal access token.
-- Nifty 500 list is downloaded from NSE. If that is blocked from GitHub, put the CSV at `data/nifty500.csv` in the repo.
-- Rate limit: default 6 requests/second (`--rps`). Live mode first checks today's opening turnover for every stock,
-  then fetches history only for stocks that pass 20 Cr, so it needs far fewer API calls.
-- Tuning flags: `--dry-days`, `--dry-avg`, `--dry-peak`, `--min-spike-prev`, `--min-turnover-cr`, `--universe`.
-- In live mode the funnel's "dry" count is among stocks that already passed the turnover filter.
+- Market closed / holiday: the page shows the last session with a banner.
+- The Upstox access token expires daily; update the secret each morning (or the page shows "token reject").
+- Nifty 500 list comes from NSE; if blocked, put the CSV at `data/nifty500.csv` in the repo.
+- Rate limit: 6 requests/second (`--rps`).
 - For learning/research only, not investment advice.

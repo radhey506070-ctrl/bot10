@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 """
-NSE volume screener on UPSTOX 15m candles  ->  results page for GitHub Pages
+NSE volume scanner on UPSTOX 15m candles  ->  data.json + interactive page (GitHub Pages)
 
-Logic (same as screener.py):
-  1. Opening 15m candle (09:15-09:30) turnover >= --min-turnover-cr (default 20 Cr)
-  2. Previous --dry-days sessions (default 2) were DRY on the 15m chart
-  3. Opening volume >= --min-spike-prev x the biggest 15m candle of the dry sessions
-Universe: Nifty 500 and/or F&O stocks.
+Backend (this file) collects, for every Nifty 500 / F&O stock whose opening 15m candle
+turnover is >= --floor-cr:
+   - opening candle volume / turnover / gap / live price
+   - per-session 15m volume stats (sum, bars, peak) for the last 15 sessions
+The page (frontend.py) applies the thresholds IN THE BROWSER, so every setting
+(turnover, dry days, dry ratios, spike...) can be changed on the page without re-running.
 
-Needs the env var UPSTOX_TOKEN (GitHub secret) for today's intraday candles.
-Outputs: site/index.html, site/results.json, results/*.csv
+The thresholds given here (--min-turnover-cr, --dry-days, ...) are only the DEFAULTS shown
+on the page and the ones used for Telegram alerts.
+
+Needs env var UPSTOX_TOKEN (GitHub secret) for today's intraday candles.
 """
 import argparse
 import concurrent.futures as cf
 import datetime as dt
 import gzip
-import html
 import json
 import os
 import sys
@@ -28,11 +30,13 @@ import pandas as pd
 import requests
 
 import screener as S
+from frontend import INDEX_HTML
 
 BASE = "https://api.upstox.com/v3/historical-candle"
 INSTR_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 SITE = Path("site")
 OUT_DIR = Path("results")
+KEEP_SESSIONS = 15
 
 
 # ----------------------------------------------------------------------------
@@ -116,31 +120,30 @@ def load_instruments() -> list:
 
 
 def build_universe(kind: str, instruments: list):
-    eq, fno = {}, {}
+    """-> (uni {symbol: key}, n500 set, fno set, notes)"""
+    eq, fno_map = {}, {}
     for i in instruments:
         seg, typ = i.get("segment"), i.get("instrument_type")
         if seg == "NSE_EQ" and typ == "EQ":
             eq[str(i.get("trading_symbol", "")).upper()] = i["instrument_key"]
         elif seg == "NSE_FO" and typ == "FUT" and i.get("underlying_type") == "EQUITY":
-            fno[str(i.get("underlying_symbol", "")).upper()] = i["underlying_key"]
+            fno_map[str(i.get("underlying_symbol", "")).upper()] = i["underlying_key"]
 
     notes = []
-    n500 = {}
-    if kind in ("nifty500", "union", "intersection"):
-        syms = S.load_symbols("nifty500")
-        n500 = {s: eq[s] for s in syms if s in eq}
-        miss = len(syms) - len(n500)
-        if miss:
-            notes.append(f"{miss} Nifty 500 symbols not found in Upstox NSE_EQ list (renamed/new)")
+    syms = S.load_symbols("nifty500")
+    n500 = {s: eq[s] for s in syms if s in eq}
+    miss = len(syms) - len(n500)
+    if miss:
+        notes.append(f"{miss} Nifty 500 symbols not found in Upstox NSE_EQ list (renamed/new)")
     if kind == "nifty500":
-        uni = n500
+        uni = dict(n500)
     elif kind == "fno":
-        uni = fno
+        uni = dict(fno_map)
     elif kind == "union":
-        uni = {**fno, **n500}
+        uni = {**fno_map, **n500}
     else:
-        uni = {s: k for s, k in n500.items() if s in fno}
-    return uni, notes
+        uni = {s: k for s, k in n500.items() if s in fno_map}
+    return uni, set(n500), set(fno_map), notes
 
 
 # ----------------------------------------------------------------------------
@@ -178,17 +181,53 @@ def bump(d, k, n=1):
     d[k] = d.get(k, 0) + n
 
 
+def make_row(sym, raw, target, n500, fno):
+    """Per-stock raw numbers for the page. None if the data is unusable."""
+    d = S.normalize(raw)
+    if d.empty:
+        return None
+    dates = pd.Series(d.index.date, index=d.index).values
+    today = d[dates == target]
+    if today.empty or today.index[0].time() != dt.time(9, 15):
+        return None
+    prior = d[dates < target]
+    if prior.empty:
+        return None
+    pdates = pd.Series(prior.index.date, index=prior.index).values
+    stats = [[int(v.sum()), int(v.count()), int(v.max())]
+             for _, v in prior["Volume"].groupby(pdates)]
+    stats = stats[-KEEP_SESSIONS:]
+    o = today.iloc[0]
+    vol = float(o["Volume"])
+    tp = (float(o["High"]) + float(o["Low"]) + float(o["Close"])) / 3.0
+    prev_close = float(prior["Close"].iloc[-1])
+    last = float(today["Close"].iloc[-1])
+    return {
+        "s": sym,
+        "n5": int(sym in n500),
+        "fo": int(sym in fno),
+        "turn": round(vol * tp / 1e7, 2),
+        "ov": int(vol),
+        "gap": round((float(o["Open"]) / prev_close - 1) * 100, 2),
+        "oc": round((float(o["Close"]) / float(o["Open"]) - 1) * 100, 2),
+        "ltp": round(last, 2),
+        "chg": round((last / prev_close - 1) * 100, 2),
+        "d": stats,
+        "_t": today.index[-1],
+    }
+
+
 # ----------------------------------------------------------------------------
 # Scan
 # ----------------------------------------------------------------------------
 def scan(a, uni, up, target, live):
+    """-> frames {symbol: combined raw df} for stocks with opening turnover >= floor"""
     syms = sorted(uni)
-    status, results = {}, []
-    stats = {"usable": 0, "turn": 0}
+    status, frames = {}, {}
+    stats = {"usable": 0, "floor": 0}
     from_d = lambda d: (d - dt.timedelta(days=28)).isoformat()  # noqa: E731
 
     if live:
-        # Stage 1: today's candles for everyone -> keep only big opening turnover
         data = pmap(lambda s: up.today(uni[s]), syms, a.workers)
         survivors = {}
         for s, tup in data.items():
@@ -205,12 +244,9 @@ def scan(a, uni, up, target, live):
                 bump(status, "open_bar_partial")
                 continue
             stats["usable"] += 1
-            if turn >= a.min_turnover_cr:
+            if turn >= a.floor_cr:
                 survivors[s] = df
-        stats["turn"] = len(survivors)
-        print(f"Stage 1: {stats['usable']} usable, {len(survivors)} with opening turnover >= {a.min_turnover_cr:g} Cr")
-
-        # Stage 2: history only for the survivors
+        print(f"Stage 1: {stats['usable']} usable, {len(survivors)} with opening turnover >= {a.floor_cr:g} Cr")
         yday = target - dt.timedelta(days=1)
         hist = pmap(lambda s: up.hist(uni[s], yday.isoformat(), from_d(yday)), list(survivors), a.workers)
         for s, tup in hist.items():
@@ -219,11 +255,7 @@ def scan(a, uni, up, target, live):
                 bump(status, f"hist_http_{code}")
                 continue
             raw = pd.concat([hdf, survivors[s]])
-            raw = raw[~raw.index.duplicated(keep="last")].sort_index()
-            res, st = S.analyze(s, raw, target, a, live=True)
-            bump(status, st)
-            if res:
-                results.append(res)
+            frames[s] = raw[~raw.index.duplicated(keep="last")].sort_index()
     else:
         data = pmap(lambda s: up.hist(uni[s], target.isoformat(), from_d(target)), syms, a.workers)
         for s, tup in data.items():
@@ -231,93 +263,56 @@ def scan(a, uni, up, target, live):
             if df is None:
                 bump(status, f"hist_http_{code}")
                 continue
-            res, st = S.analyze(s, df, target, a, live=False)
-            bump(status, st)
-            if res:
-                results.append(res)
-        stats["usable"] = len(results)
-        stats["turn"] = sum(r["turn_ok"] for r in results)
-    return results, status, stats
-
-
-# ----------------------------------------------------------------------------
-# Page
-# ----------------------------------------------------------------------------
-PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Volume Dry &rarr; Opening Spike</title>
-<style>
- body{background:#0b141d;color:#dfe6ee;font-family:system-ui,Segoe UI,Roboto,sans-serif;margin:0;padding:16px}
- h1{text-align:center;margin:8px 0 4px;font-size:22px}
- .sub{text-align:center;color:#8ea0b3;font-size:13px;margin-bottom:14px}
- .wrap{overflow-x:auto;max-width:1000px;margin:0 auto}
- table{border-collapse:collapse;width:100%;min-width:620px}
- th,td{padding:8px 10px;border-bottom:1px solid #1f2d3b;text-align:right;font-size:14px;white-space:nowrap}
- th:first-child,td:first-child{text-align:left}
- th{color:#c9a227;font-weight:600;position:sticky;top:0;background:#0b141d}
- a{color:#7cc4ff;text-decoration:none}
- .pos{color:#3ddc97}.neg{color:#ff6b6b}
- pre{background:#0f1b27;border:1px solid #1f2d3b;border-radius:8px;padding:10px;font-size:12px;overflow-x:auto;max-width:1000px;margin:14px auto}
- h2{max-width:1000px;margin:18px auto 6px;font-size:15px;color:#c9a227}
- .empty{text-align:center;color:#8ea0b3;padding:26px}
-</style></head><body>
-<h1>Volume Dry &rarr; Opening Spike</h1>
-<div class="sub">%%SUB%%</div>
-<div class="wrap">%%TABLE%%</div>
-%%NEAR%%
-<h2>Funnel</h2><pre>%%FUNNEL%%</pre>
-</body></html>"""
-
-COLS = [("Symbol", "Stock"), ("OpenTurnoverCr", "Open turnover (Cr)"),
-        ("SpikeVsPrevPeakX", "x prev peak"), ("PrevAvgRatio", "Prev avg ratio"),
-        ("PrevPeakRatio", "Prev peak ratio"), ("GapPct", "Gap %"),
-        ("OpenCandlePct", "Open candle %"), ("Close", "Close")]
-
-
-def html_table(df: pd.DataFrame, empty_msg: str) -> str:
-    if df.empty:
-        return f'<div class="empty">{html.escape(empty_msg)}</div>'
-    head = "".join(f"<th>{h}</th>" for _, h in COLS if _ in df.columns)
-    rows = []
-    for r in df.to_dict("records"):
-        sym = str(r["Symbol"])
-        link = f"https://www.tradingview.com/chart/?symbol=NSE%3A{quote(sym, safe='')}"
-        tds = [f'<td><a href="{link}" target="_blank" rel="noopener">{html.escape(sym)}</a></td>']
-        for c, _ in COLS[1:]:
-            if c not in df.columns:
+            info = opening_info(df, target)
+            if info is None:
+                bump(status, "no_open_bar")
                 continue
-            v = r[c]
-            cls = ""
-            if c in ("GapPct", "OpenCandlePct"):
-                cls = ' class="pos"' if v > 0 else (' class="neg"' if v < 0 else "")
-            tds.append(f"<td{cls}>{v}</td>")
-        rows.append("<tr>" + "".join(tds) + "</tr>")
-    return f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+            stats["usable"] += 1
+            if info[0] >= a.floor_cr:
+                frames[s] = df
+    stats["floor"] = len(frames)
+    return frames, status, stats
 
 
-def write_site(sub: str, funnel: list, matches: pd.DataFrame, near: pd.DataFrame, empty_msg: str):
+def latest_session(up, uni, today):
+    probe = uni.get("RELIANCE") or next(iter(uni.values()))
+    df, _ = up.hist(probe, today.isoformat(), (today - dt.timedelta(days=10)).isoformat())
+    if df is None:
+        return None
+    return S.normalize(df).index[-1].date()
+
+
+# ----------------------------------------------------------------------------
+# Output
+# ----------------------------------------------------------------------------
+def write_site(data: dict):
     SITE.mkdir(exist_ok=True)
-    near_html = ""
-    if len(near):
-        near_html = ('<h2>Near misses (turnover OK, previous days not dry enough)</h2><div class="wrap">'
-                     + html_table(near, "") + "</div>")
-    page = (PAGE.replace("%%SUB%%", html.escape(sub))
-                .replace("%%TABLE%%", html_table(matches, empty_msg))
-                .replace("%%NEAR%%", near_html)
-                .replace("%%FUNNEL%%", html.escape("\n".join(funnel))))
-    (SITE / "index.html").write_text(page, encoding="utf-8")
-    (SITE / "results.json").write_text(matches.to_json(orient="records"), encoding="utf-8")
+    (SITE / "index.html").write_text(INDEX_HTML, encoding="utf-8")
+    (SITE / "data.json").write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
 
 
-# ----------------------------------------------------------------------------
-# Main
-# ----------------------------------------------------------------------------
+def prev_notified(target) -> set:
+    """Symbols already alerted today (read from the previously deployed data.json)."""
+    repo = os.getenv("GITHUB_REPOSITORY", "")
+    if "/" not in repo:
+        return set()
+    owner, name = repo.split("/", 1)
+    try:
+        j = requests.get(f"https://{owner}.github.io/{name}/data.json", timeout=15).json()
+        if j.get("target") == str(target):
+            return set(j.get("notified", []))
+    except Exception:  # noqa: BLE001
+        pass
+    return set()
+
+
 def parse(argv=None):
-    p = argparse.ArgumentParser(description="NSE dry-volume -> opening-spike screener (Upstox 15m)")
+    p = argparse.ArgumentParser(description="NSE dry-volume -> opening-spike scanner (Upstox 15m)")
     p.add_argument("--date", default="today", help="today | latest | YYYY-MM-DD")
     p.add_argument("--universe", default="union", choices=["nifty500", "fno", "union", "intersection"])
-    p.add_argument("--min-turnover-cr", type=float, default=20.0)
+    p.add_argument("--floor-cr", type=float, default=5.0,
+                   help="data floor: stocks below this opening turnover are not sent to the page")
+    p.add_argument("--min-turnover-cr", type=float, default=20.0, help="default on the page + Telegram")
     p.add_argument("--dry-days", type=int, default=2)
     p.add_argument("--dry-avg", type=float, default=0.5)
     p.add_argument("--dry-peak", type=float, default=0.6)
@@ -333,11 +328,11 @@ def parse(argv=None):
 def run(a):
     now_ist = pd.Timestamp.now(tz=S.IST)
     today = now_ist.date()
-    stamp = f"{now_ist:%d %b %Y, %I:%M %p} IST"
+    updated_text = f"{now_ist:%d %b %Y, %I:%M %p} IST"
     token = os.getenv("UPSTOX_TOKEN", "").strip()
 
     instruments = load_instruments()
-    uni, notes = build_universe(a.universe, instruments)
+    uni, n500, fno, notes = build_universe(a.universe, instruments)
     if a.limit:
         uni = dict(list(sorted(uni.items()))[:a.limit])
     print(f"Universe '{a.universe}': {len(uni)} stocks")
@@ -347,74 +342,109 @@ def run(a):
         sys.exit("Universe is empty.")
 
     up = Upstox(token, a.rps)
+    banner = ""
 
     if a.date == "today":
-        target, live = today, True
         if not token:
             sys.exit("UPSTOX_TOKEN is not set (needed for today's intraday candles).")
+        target, live = today, True
     elif a.date == "latest":
-        probe = uni.get("RELIANCE") or next(iter(uni.values()))
-        df, _ = up.hist(probe, today.isoformat(), (today - dt.timedelta(days=10)).isoformat())
-        if df is None:
+        target = latest_session(up, uni, today)
+        if target is None:
             sys.exit("Could not determine the latest session (probe request failed).")
-        target, live = S.normalize(df).index[-1].date(), False
-    else:
-        target = dt.date.fromisoformat(a.date)
         live = False
+    else:
+        target, live = dt.date.fromisoformat(a.date), False
 
-    results, status, stats = scan(a, uni, up, target, live)
+    frames, status, stats = scan(a, uni, up, target, live)
+
+    # market closed / holiday -> fall back to the last session so the page is still useful
+    if live and stats["usable"] == 0 and not up.auth_failed:
+        last = latest_session(up, uni, today)
+        if last is not None:
+            banner = (f"Aaj ({today:%d %b}) market band hai ya data abhi nahi aaya. "
+                      f"Last session ({last:%d %b %Y}) ka data dikha rahe hain.")
+            print(banner)
+            target, live = last, False
+            frames, status, stats = scan(a, uni, up, target, False)
+
+    defaults = {"minTurn": a.min_turnover_cr, "dryDays": a.dry_days, "dryAvg": a.dry_avg,
+                "dryPeak": a.dry_peak, "spikePrev": a.min_spike_prev, "spikeBase": a.min_spike,
+                "baseDays": a.base_days, "refresh": 60}
+    base_data = {"target": str(target), "live": live, "updated_text": updated_text,
+                 "generated_iso": now_ist.isoformat(), "floor_cr": a.floor_cr,
+                 "defaults": defaults, "banner": banner, "scanned": stats["usable"],
+                 "stocks": [], "notified": [], "status": status}
+
+    if live and up.auth_failed and stats["usable"] == 0:
+        msg = ("UPSTOX_TOKEN reject ho gaya (expire ya intraday candles ke liye allowed nahi). "
+               "Naya access token bana ke GitHub secret update karo.")
+        print(msg)
+        base_data["error"] = msg
+        write_site(base_data)
+        S.write_summary("### Volume scanner\n" + msg)
+        sys.exit(1)
+
+    if stats["usable"] == 0:
+        msg = f"{target}: 15m data nahi mila (market holiday ya data available nahi)."
+        print(msg)
+        base_data["error"] = msg
+        write_site(base_data)
+        S.write_summary("### Volume scanner\n" + msg)
+        return
+
+    rows, last_ts, results = [], None, []
+    for s, raw in frames.items():
+        row = make_row(s, raw, target, n500, fno)
+        if row is None:
+            continue
+        ts = row.pop("_t")
+        last_ts = ts if last_ts is None or ts > last_ts else last_ts
+        rows.append(row)
+        res, st = S.analyze(s, raw, target, a, live=live)
+        bump(status, st)
+        if res:
+            results.append(res)
 
     final = [r for r in results
              if r["turn_ok"] and r["dry_ok"] and r["spike_prev_ok"] and r["spike_ok"]]
-    n_dry = sum(r["dry_ok"] for r in results)
-    n_both = sum(r["turn_ok"] and r["dry_ok"] for r in results)
+    final_syms = {r["Symbol"] for r in final}
+    already = prev_notified(target)
+    new_syms = sorted(final_syms - already)
+
+    base_data.update({
+        "stocks": rows,
+        "last_candle": last_ts.tz_convert(S.IST).strftime("%H:%M") if last_ts is not None else "",
+        "notified": sorted(already | final_syms),
+        "status": status,
+    })
+    write_site(base_data)
+
     funnel = [
         f"Stocks in universe           : {len(uni)}",
         f"Usable data                  : {stats['usable']}",
-        f"Opening turnover >= {a.min_turnover_cr:g} Cr    : {stats['turn']}",
-        f"Previous {a.dry_days} day(s) DRY         : {n_dry}",
-        f"Turnover + dry               : {n_both}",
-        f"Final (opening >= {a.min_spike_prev:g}x prev peak): {len(final)}",
+        f"Opening turnover >= {a.floor_cr:g} Cr (floor): {stats['floor']}",
+        f"Stocks sent to page          : {len(rows)}",
+        f"Match with default settings  : {len(final)}  (turnover>={a.min_turnover_cr:g}Cr, {a.dry_days} dry days, "
+        f">={a.min_spike_prev:g}x dry peak)",
         f"Skipped / failed             : {status}",
     ] + [f"note: {n}" for n in notes]
     print("\n".join(["", "=== FUNNEL ==="] + funnel))
 
-    sub = f"Session {target} | updated {stamp} | {len(uni)} stocks | {len(final)} match"
-    cols = [c for c, _ in COLS]
-
-    if live and up.auth_failed and stats["usable"] == 0:
-        msg = ("UPSTOX_TOKEN was rejected (expired or not allowed for intraday candles). "
-               "Generate a fresh access token and update the GitHub secret.")
-        print(msg)
-        write_site(sub, funnel, pd.DataFrame(columns=cols), pd.DataFrame(columns=cols), msg)
-        S.write_summary("### Volume screener\n" + msg)
-        sys.exit(1)
-
-    if stats["usable"] == 0:
-        msg = (f"No 15m data for {target}: market holiday, session not started, "
-               f"or data not available yet.")
-        print(msg)
-        write_site(sub, funnel, pd.DataFrame(columns=cols), pd.DataFrame(columns=cols), msg)
-        S.write_summary("### Volume screener\n" + msg)
-        return
-
+    cols = ["Symbol", "Date", "OpenTurnoverCr", "OpenVol", "SpikeVsPrevPeakX", "SpikeX",
+            "PrevAvgRatio", "PrevPeakRatio", "GapPct", "OpenCandlePct", "Close"]
     out = pd.DataFrame(final)[cols] if final else pd.DataFrame(columns=cols)
     out = out.sort_values("OpenTurnoverCr", ascending=False)
-    near = sorted([r for r in results if r["turn_ok"] and not r["dry_ok"]],
-                  key=lambda r: r["PrevAvgRatio"])[:10]
-    near_df = pd.DataFrame(near)[cols] if near else pd.DataFrame(columns=cols)
-
-    write_site(sub, funnel, out, near_df, "Koi stock match nahi hua")
     OUT_DIR.mkdir(exist_ok=True)
     out.to_csv(OUT_DIR / f"upstox_screener_{target}.csv", index=False)
-
-    print(f"\n=== MATCHES ({len(out)}) ===")
+    print(f"\n=== MATCHES with default settings ({len(out)}) ===")
     print(out.to_string(index=False) if len(out) else "None")
-    S.write_summary("\n".join([f"### Volume screener - {target}", "", "```", *funnel, "```", "",
-                               S.to_md(out) if len(out) else "_No matches._"]))
-    if len(out):
+    S.write_summary("\n".join([f"### Volume scanner - {target}", "", "```", *funnel, "```", "",
+                               S.to_md(out) if len(out) else "_No matches with default settings._"]))
+
+    if new_syms and live:
         lines = [f"Volume dry -> opening spike | {target}"]
-        for _, r in out.head(20).iterrows():
+        for _, r in out[out["Symbol"].isin(new_syms)].head(20).iterrows():
             lines.append(f"{r.Symbol}: {r.OpenTurnoverCr} Cr, {r.SpikeVsPrevPeakX}x prev peak, gap {r.GapPct}%")
         S.notify_telegram("\n".join(lines))
 
