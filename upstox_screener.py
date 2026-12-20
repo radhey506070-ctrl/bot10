@@ -130,12 +130,19 @@ def build_universe(kind: str, instruments: list):
             fno_map[str(i.get("underlying_symbol", "")).upper()] = i["underlying_key"]
 
     notes = []
-    syms = S.load_symbols("nifty500")
+    try:
+        syms = S.load_symbols("nifty500")
+    except SystemExit:
+        syms = set()
+        notes.append("Nifty 500 list download nahi hui (NSE block kar raha hai). Abhi sirf F&O stocks scan ho rahe hain. "
+                     "Repo mein data/nifty500.csv upload karo.")
     n500 = {s: eq[s] for s in syms if s in eq}
     miss = len(syms) - len(n500)
     if miss:
         notes.append(f"{miss} Nifty 500 symbols not found in Upstox NSE_EQ list (renamed/new)")
-    if kind == "nifty500":
+    if not n500 and kind in ("nifty500", "intersection"):
+        uni = dict(fno_map)
+    elif kind == "nifty500":
         uni = dict(n500)
     elif kind == "fno":
         uni = dict(fno_map)
@@ -342,7 +349,7 @@ def run(a):
         sys.exit("Universe is empty.")
 
     up = Upstox(token, a.rps)
-    banner = ""
+    banner = " ".join(n for n in notes if n.startswith("Nifty 500 list"))
 
     if a.date == "today":
         if not token:
@@ -362,8 +369,9 @@ def run(a):
     if live and stats["usable"] == 0 and not up.auth_failed:
         last = latest_session(up, uni, today)
         if last is not None:
-            banner = (f"Aaj ({today:%d %b}) market band hai ya data abhi nahi aaya. "
-                      f"Last session ({last:%d %b %Y}) ka data dikha rahe hain.")
+            banner = (banner + " " if banner else "") + (
+                f"Aaj ({today:%d %b}) market band hai ya data abhi nahi aaya. "
+                f"Last session ({last:%d %b %Y}) ka data dikha rahe hain.")
             print(banner)
             target, live = last, False
             frames, status, stats = scan(a, uni, up, target, False)

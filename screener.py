@@ -38,7 +38,8 @@ NSE_HEADERS = {
     "Referer": "https://www.nseindia.com/",
 }
 URLS = {
-    "nifty500": ["https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
+    "nifty500": ["https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
+                 "https://archives.nseindia.com/content/indices/ind_nifty500list.csv",
                  "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"],
     "fno": ["https://archives.nseindia.com/content/fo/fo_mktlots.csv"],
 }
