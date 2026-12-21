@@ -7,7 +7,7 @@ Logic:
 2. Previous N sessions DRY on 15m (default N = 2): each day's avg volume <= 0.5 x baseline avg and its biggest candle <= 0.6 x baseline peak (baseline = the 10 sessions before the dry days)
 3. Opening volume >= 5 x the biggest 15m candle of the dry days
 
-Page features: Matches / Near miss, sort (Turnover / Spike / Dryness), All / F&O / Nifty 500, Watchlist (star), Alerts (browser notification + beep), Settings (saved in your browser).
+Page features: Matches / Near miss, sort (Turnover / Spike / Dryness), All / F&O / Nifty 500 / Rs 100+, Watchlist (star), Alerts (browser notification + beep), Settings (saved in your browser).
 
 ## Files (all in the repo root, except the workflow)
 - `upstox_screener.py`  - backend: fetches Upstox candles, writes `site/data.json`
@@ -22,6 +22,14 @@ Page features: Matches / Near miss, sort (Turnover / Spike / Dryness), All / F&O
    (optional: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`)
 3. Actions -> Upstox Volume Screener -> Run workflow
 4. Open https://<user>.github.io/<repo>/
+
+## Universe (what gets scanned)
+Default `union` = **Nifty 500 + F&O stocks + every NSE stock priced above Rs 100** (`price_min`).
+The page has four toggles: **All / F&O / Nifty 500 / Rs 100+**. The Rs 100+ button uses the price in Settings
+(*Rs toggle: min stock price*, default 100). Stocks outside Nifty 500 / F&O only exist in the data above the
+workflow's `price_min`, so the page cannot go below it for them.
+To save API calls, a batch LTP pass runs first (price + day volume). A stock whose whole-day turnover is below
+the data floor cannot have a big opening candle, so its candles are not fetched.
 
 ## How the settings work
 The backend sends raw numbers for every stock whose opening turnover is above a **data floor** (default 5 Cr,

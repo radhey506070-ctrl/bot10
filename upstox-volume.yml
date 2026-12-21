@@ -1,0 +1,94 @@
+name: Upstox Volume Screener
+
+on:
+  schedule:
+    # every 15 min, 09:30-16:15 IST (04:00-10:59 UTC), Monday-Friday. GitHub can delay runs by a few minutes.
+    - cron: "*/15 4-10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "today | latest | YYYY-MM-DD"
+        default: "today"
+      universe:
+        description: "union (Nifty 500 + F&O + price above price_min) | price | nifty500 | fno | intersection"
+        default: "union"
+      floor_cr:
+        description: "Data floor: min opening turnover (Cr) sent to the page"
+        default: "5"
+      price_min:
+        description: "Also scan every NSE stock above this price (Rs), besides Nifty 500 / F&O"
+        default: "100"
+      min_turnover_cr:
+        description: "Default turnover on the page + Telegram (Cr)"
+        default: "20"
+      dry_days:
+        description: "Default dry sessions"
+        default: "2"
+      min_spike_prev:
+        description: "Default opening volume >= N x biggest dry-day candle"
+        default: "5"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run screener
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python upstox_screener.py \
+            --date "${{ github.event.inputs.date || 'today' }}" \
+            --universe "${{ github.event.inputs.universe || 'union' }}" \
+            --floor-cr "${{ github.event.inputs.floor_cr || '5' }}" \
+            --price-min "${{ github.event.inputs.price_min || '100' }}" \
+            --min-turnover-cr "${{ github.event.inputs.min_turnover_cr || '20' }}" \
+            --dry-days "${{ github.event.inputs.dry_days || '2' }}" \
+            --min-spike-prev "${{ github.event.inputs.min_spike_prev || '5' }}"
+
+      - name: Upload CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screener-results
+          path: results/
+          if-no-files-found: ignore
+
+      - name: Configure Pages
+        if: always() && hashFiles('site/index.html') != ''
+        uses: actions/configure-pages@v5
+
+      - name: Upload site
+        if: always() && hashFiles('site/index.html') != ''
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        if: always() && hashFiles('site/index.html') != ''
+        uses: actions/deploy-pages@v4

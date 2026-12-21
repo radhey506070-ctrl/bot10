@@ -28,7 +28,7 @@ button{font:inherit;cursor:pointer}
 .note.err{color:#ff9b9b;border-color:#6b2f2f}
 .note.plain{color:var(--mut)}
 #list{max-width:1100px;margin:14px auto 40px;padding:0 14px;overflow-x:auto}
-table{border-collapse:collapse;width:100%;min-width:800px}
+table{border-collapse:collapse;width:100%;min-width:820px}
 th,td{padding:9px 10px;border-bottom:1px solid var(--line);text-align:right;font-size:14px;white-space:nowrap}
 th:nth-child(2),td:nth-child(2){text-align:left}
 th:last-child,td:last-child{text-align:left}
@@ -70,7 +70,7 @@ input[type=number]{background:#0a1520;color:var(--txt);border:1px solid #3a5069;
 <div class="groups">
   <div class="seg" id="gMode"><button data-v="match" class="on">Matches</button><button data-v="near">Near miss</button></div>
   <div class="seg" id="gSort"><button data-v="turn" class="on">Turnover</button><button data-v="spike">Spike</button><button data-v="dry">Dryness</button></div>
-  <div class="seg" id="gUni"><button data-v="all" class="on">All</button><button data-v="fo">F&amp;O</button><button data-v="n5">Nifty 500</button></div>
+  <div class="seg" id="gUni"><button data-v="all" class="on">All</button><button data-v="fo">F&amp;O</button><button data-v="n5">Nifty 500</button><button data-v="p">&#8377;100+</button></div>
 </div>
 
 <div id="list"></div>
@@ -84,6 +84,7 @@ input[type=number]{background:#0a1520;color:var(--txt);border:1px solid #3a5069;
   <div class="row"><div>Opening volume &ge; &times; dry-days peak<small>spike kitna bada ho</small></div><input type="number" id="cSpikePrev" step="1" min="0"></div>
   <div class="row"><div>Opening volume &ge; &times; baseline avg<small>0 = band</small></div><input type="number" id="cSpikeBase" step="1" min="0"></div>
   <div class="row"><div>Baseline sessions<small>3 se 10</small></div><input type="number" id="cBase" step="1" min="3" max="10"></div>
+  <div class="row"><div>&#8377; toggle: min stock price<small id="priceHint">is price se upar ke saare stocks &#8377; toggle mein aayenge</small></div><input type="number" id="cPriceMin" step="10" min="0"></div>
   <div class="row"><div>Auto refresh (sec)<small>0 = band</small></div><input type="number" id="cRefresh" step="10" min="0"></div>
   <div class="actions"><button class="ghost" id="bReset">Reset</button><button class="ghost on" id="bClose">Done</button></div>
 </div></div>
@@ -98,12 +99,12 @@ input[type=number]{background:#0a1520;color:var(--txt);border:1px solid #3a5069;
 
 <script>
 (function(){
-const FALLBACK={minTurn:20,dryDays:2,dryAvg:0.5,dryPeak:0.6,spikePrev:5,spikeBase:0,baseDays:10,refresh:60};
+const FALLBACK={minTurn:20,dryDays:2,dryAvg:0.5,dryPeak:0.6,spikePrev:5,spikeBase:0,baseDays:10,refresh:60,priceMin:100};
 const KEY={cfg:'vs_cfg_v1',watch:'vs_watch_v1',alert:'vs_alert_v1'};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const FIELDS=[['cTurn','minTurn'],['cDryDays','dryDays'],['cDryAvg','dryAvg'],['cDryPeak','dryPeak'],['cSpikePrev','spikePrev'],['cSpikeBase','spikeBase'],['cBase','baseDays'],['cRefresh','refresh']];
-const LIMITS={minTurn:[0,100000],dryDays:[1,5],dryAvg:[0.01,50],dryPeak:[0.01,50],spikePrev:[0,100000],spikeBase:[0,100000],baseDays:[3,10],refresh:[0,3600]};
+const FIELDS=[['cTurn','minTurn'],['cDryDays','dryDays'],['cDryAvg','dryAvg'],['cDryPeak','dryPeak'],['cSpikePrev','spikePrev'],['cSpikeBase','spikeBase'],['cBase','baseDays'],['cRefresh','refresh'],['cPriceMin','priceMin']];
+const LIMITS={minTurn:[0,100000],dryDays:[1,5],dryAvg:[0.01,50],dryPeak:[0.01,50],spikePrev:[0,100000],spikeBase:[0,100000],baseDays:[3,10],refresh:[0,3600],priceMin:[0,1000000]};
 let DATA=null,CFG=null,WATCH=new Set(),ALERT={notify:false,sound:false};
 let view={mode:'match',sort:'turn',uni:'all',watchOnly:false};
 let lastMatches=null,timer=null;
@@ -183,7 +184,7 @@ function render(){
   if(!DATA)return;
   const all=computeAll();
   const allMatches=all.filter(x=>x.e.match);
-  let items=all.filter(x=>view.uni==='fo'?x.s.fo:(view.uni==='n5'?x.s.n5:true));
+  let items=all.filter(x=>view.uni==='fo'?x.s.fo:(view.uni==='n5'?x.s.n5:(view.uni==='p'?x.s.ltp>CFG.priceMin:true)));
   const matches=items.filter(x=>x.e.match);
   let shown;
   if(view.watchOnly){shown=items.filter(x=>WATCH.has(x.s.s));}
@@ -192,6 +193,8 @@ function render(){
   const sorters={turn:(a,b)=>b.s.turn-a.s.turn,spike:(a,b)=>b.e.spikePrev-a.e.spikePrev,dry:(a,b)=>a.e.avgR-b.e.avgR};
   shown=shown.slice().sort(sorters[view.sort]);
 
+  const pb=document.querySelector('#gUni button[data-v="p"]');
+  if(pb)pb.textContent='\u20B9'+CFG.priceMin+'+';
   const live=!!DATA.live;
   $('sub').innerHTML='<span class="dot'+(live?' live':'')+'"></span>'+(live?'LIVE price':'Last session')
     +' | Updated: '+esc(DATA.updated_text||'-')+(DATA.last_candle?' (last candle '+esc(DATA.last_candle)+')':'')
@@ -201,6 +204,7 @@ function render(){
   if(DATA.error)b+='<div class="note err">'+esc(DATA.error)+'</div>';
   if(DATA.banner)b+='<div class="note">'+esc(DATA.banner)+'</div>';
   if(CFG.minTurn<(DATA.floor_cr||0))b+='<div class="note">Data floor '+DATA.floor_cr+' Cr hai, isliye '+DATA.floor_cr+' Cr se kam turnover wale stocks yahan nahi aayenge.</div>';
+  if(CFG.priceMin<(DATA.price_min||0))b+='<div class="note">Nifty 500 / F&O ke bahar ke stocks sirf &#8377;'+DATA.price_min+' se upar hi data mein hain.</div>';
   $('banner').innerHTML=b;
 
   if(!shown.length){

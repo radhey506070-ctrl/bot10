@@ -2,17 +2,19 @@
 """
 NSE volume scanner on UPSTOX 15m candles  ->  data.json + interactive page (GitHub Pages)
 
-Backend (this file) collects, for every Nifty 500 / F&O stock whose opening 15m candle
-turnover is >= --floor-cr:
+Universe (default "union"):  Nifty 500  +  F&O stocks  +  EVERY NSE stock priced above --price-min (Rs 100)
+
+Backend (this file) collects, for every stock whose opening 15m candle turnover is >= --floor-cr:
    - opening candle volume / turnover / gap / live price
    - per-session 15m volume stats (sum, bars, peak) for the last 15 sessions
-The page (frontend.py) applies the thresholds IN THE BROWSER, so every setting
-(turnover, dry days, dry ratios, spike...) can be changed on the page without re-running.
+The page (frontend.py) applies all thresholds IN THE BROWSER, so every setting (turnover, dry days,
+dry ratios, spike, price filter ...) can be changed on the page without re-running.
 
-The thresholds given here (--min-turnover-cr, --dry-days, ...) are only the DEFAULTS shown
-on the page and the ones used for Telegram alerts.
+To keep API calls low, one batch-LTP pass runs first (500 stocks per call): it gives the price (for the
+"price above 100" rule) and the day's volume so far. A stock whose whole-day turnover is still below the
+floor cannot have a big opening candle, so it is skipped without fetching candles.
 
-Needs env var UPSTOX_TOKEN (GitHub secret) for today's intraday candles.
+Needs env var UPSTOX_TOKEN (GitHub secret).
 """
 import argparse
 import concurrent.futures as cf
@@ -33,6 +35,7 @@ import screener as S
 from frontend import INDEX_HTML
 
 BASE = "https://api.upstox.com/v3/historical-candle"
+QUOTE_URL = "https://api.upstox.com/v3/market-quote/ltp"
 INSTR_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 SITE = Path("site")
 OUT_DIR = Path("results")
@@ -77,6 +80,8 @@ class Upstox:
             if r.status_code == 429:               # rate limited -> back off
                 time.sleep(5 * (attempt + 1))
                 continue
+            if r.status_code in (401, 403):
+                self.auth_failed += 1
             return r
         return None
 
@@ -97,17 +102,28 @@ class Upstox:
         df = df[~df.index.duplicated(keep="last")]
         return df, 200
 
+    def quotes(self, keys: list) -> dict:
+        """Batch LTP V3 -> {instrument_key: (last_price, day_volume | None, prev_close | None)}"""
+        out = {}
+        for i in range(0, len(keys), 150):
+            chunk = keys[i:i + 150]
+            r = self._get(f"{QUOTE_URL}?instrument_key=" + ",".join(quote(k, safe="") for k in chunk))
+            if r is None or r.status_code != 200:
+                print("LTP request failed:", None if r is None else r.status_code)
+                continue
+            for v in (r.json().get("data") or {}).values():
+                tok = v.get("instrument_token")
+                if tok and v.get("last_price") is not None:
+                    out[tok] = (float(v["last_price"]), v.get("volume"), v.get("cp"))
+        return out
+
     def today(self, key: str):
-        """Today's 15m candles (needs token)."""
-        r = self._get(f"{BASE}/intraday/{quote(key, safe='')}/minutes/15")
-        if r is not None and r.status_code in (401, 403):
-            self.auth_failed += 1
-        return self._parse(r)
+        """Today's 15m candles."""
+        return self._parse(self._get(f"{BASE}/intraday/{quote(key, safe='')}/minutes/15"))
 
     def hist(self, key: str, to_date: str, from_date: str):
         """Historical 15m candles (max ~1 month per call)."""
-        r = self._get(f"{BASE}/{quote(key, safe='')}/minutes/15/{to_date}/{from_date}")
-        return self._parse(r)
+        return self._parse(self._get(f"{BASE}/{quote(key, safe='')}/minutes/15/{to_date}/{from_date}"))
 
 
 # ----------------------------------------------------------------------------
@@ -119,13 +135,21 @@ def load_instruments() -> list:
     return json.loads(gzip.decompress(r.content))
 
 
+def _is_fund(i: dict) -> bool:
+    name, sym = str(i.get("name", "")).upper(), str(i.get("trading_symbol", "")).upper()
+    return "BEES" in sym or any(t in name for t in ("ETF", "LIQUID", " FUND"))
+
+
 def build_universe(kind: str, instruments: list):
     """-> (uni {symbol: key}, n500 set, fno set, notes)"""
-    eq, fno_map = {}, {}
+    eq, eq_plain, fno_map = {}, {}, {}
     for i in instruments:
         seg, typ = i.get("segment"), i.get("instrument_type")
         if seg == "NSE_EQ" and typ == "EQ":
-            eq[str(i.get("trading_symbol", "")).upper()] = i["instrument_key"]
+            sym = str(i.get("trading_symbol", "")).upper()
+            eq[sym] = i["instrument_key"]
+            if not _is_fund(i):
+                eq_plain[sym] = i["instrument_key"]
         elif seg == "NSE_FO" and typ == "FUT" and i.get("underlying_type") == "EQUITY":
             fno_map[str(i.get("underlying_symbol", "")).upper()] = i["underlying_key"]
 
@@ -134,22 +158,23 @@ def build_universe(kind: str, instruments: list):
         syms = S.load_symbols("nifty500")
     except SystemExit:
         syms = set()
-        notes.append("Nifty 500 list download nahi hui (NSE block kar raha hai). Abhi sirf F&O stocks scan ho rahe hain. "
+        notes.append("Nifty 500 list download nahi hui (NSE block kar raha hai), isliye Nifty 500 toggle khaali rahega. "
                      "Repo mein data/nifty500.csv upload karo.")
     n500 = {s: eq[s] for s in syms if s in eq}
     miss = len(syms) - len(n500)
     if miss:
         notes.append(f"{miss} Nifty 500 symbols not found in Upstox NSE_EQ list (renamed/new)")
-    if not n500 and kind in ("nifty500", "intersection"):
-        uni = dict(fno_map)
+
+    if kind == "union":
+        uni = {**eq_plain, **fno_map, **n500}
+    elif kind == "price":
+        uni = dict(eq_plain)
     elif kind == "nifty500":
-        uni = dict(n500)
+        uni = dict(n500) if n500 else dict(fno_map)
     elif kind == "fno":
         uni = dict(fno_map)
-    elif kind == "union":
-        uni = {**fno_map, **n500}
-    else:
-        uni = {s: k for s, k in n500.items() if s in fno_map}
+    else:  # intersection
+        uni = {s: k for s, k in n500.items() if s in fno_map} if n500 else dict(fno_map)
     return uni, set(n500), set(fno_map), notes
 
 
@@ -227,11 +252,55 @@ def make_row(sym, raw, target, n500, fno):
 # ----------------------------------------------------------------------------
 # Scan
 # ----------------------------------------------------------------------------
-def scan(a, uni, up, target, live):
+def prefilter(a, uni, up, n500, fno, use_volume):
+    """Stage 0: one batch-LTP pass -> price rule + (necessary) day-turnover rule. -> (symbols, info)"""
+    q = up.quotes(list(uni.values()))
+    info = {"universe": len(uni), "quoted": len(q)}
+    guarded = a.universe in ("union", "price")
+
+    if not q:
+        print("Quotes unavailable: skipping the price/volume prefilter.")
+        base = [s for s in uni if not guarded or s in n500 or s in fno]
+        info.update(member=len(base), liquid=len(base), skipped=True)
+        return sorted(base), info
+
+    def member(s, price):
+        if a.universe == "union":
+            return s in n500 or s in fno or price > a.price_min
+        if a.universe == "price":
+            return price > a.price_min
+        return True
+
+    members, liquid = [], []
+    for s, key in uni.items():
+        t = q.get(key)
+        if t is None:                      # no quote: keep only if it belongs to a named list
+            if guarded and not (s in n500 or s in fno):
+                continue
+            members.append(s)
+            liquid.append(s)
+            continue
+        price, vol, _ = t
+        if not member(s, price):
+            continue
+        members.append(s)
+        if use_volume and isinstance(vol, (int, float)) and price * vol / 1e7 < a.floor_cr:
+            continue                       # whole-day turnover is below the floor -> opening candle is too
+        liquid.append(s)
+    if members and not liquid:
+        print("Day-volume prefilter removed everything -> ignoring it.")
+        liquid = members
+    info.update(member=len(members), liquid=len(liquid))
+    return sorted(liquid), info
+
+
+def scan(a, uni, up, target, live, n500, fno, use_volume):
     """-> frames {symbol: combined raw df} for stocks with opening turnover >= floor"""
-    syms = sorted(uni)
+    syms, pre = prefilter(a, uni, up, n500, fno, use_volume)
+    print(f"Stage 0: {pre['universe']} in universe, {pre['quoted']} quoted, {pre['member']} pass the universe/price rule, "
+          f"{pre['liquid']} to fetch")
     status, frames = {}, {}
-    stats = {"usable": 0, "floor": 0}
+    stats = {"usable": 0, "floor": 0, "pre": pre}
     from_d = lambda d: (d - dt.timedelta(days=28)).isoformat()  # noqa: E731
 
     if live:
@@ -316,7 +385,11 @@ def prev_notified(target) -> set:
 def parse(argv=None):
     p = argparse.ArgumentParser(description="NSE dry-volume -> opening-spike scanner (Upstox 15m)")
     p.add_argument("--date", default="today", help="today | latest | YYYY-MM-DD")
-    p.add_argument("--universe", default="union", choices=["nifty500", "fno", "union", "intersection"])
+    p.add_argument("--universe", default="union",
+                   choices=["union", "price", "nifty500", "fno", "intersection"],
+                   help="union = Nifty 500 + F&O + all NSE stocks above --price-min")
+    p.add_argument("--price-min", type=float, default=100.0,
+                   help="NSE stocks above this price are scanned even if they are not in Nifty 500 / F&O")
     p.add_argument("--floor-cr", type=float, default=5.0,
                    help="data floor: stocks below this opening turnover are not sent to the page")
     p.add_argument("--min-turnover-cr", type=float, default=20.0, help="default on the page + Telegram")
@@ -342,7 +415,7 @@ def run(a):
     uni, n500, fno, notes = build_universe(a.universe, instruments)
     if a.limit:
         uni = dict(list(sorted(uni.items()))[:a.limit])
-    print(f"Universe '{a.universe}': {len(uni)} stocks")
+    print(f"Universe '{a.universe}': {len(uni)} stocks before the price/volume filters")
     for n in notes:
         print("note:", n)
     if not uni:
@@ -353,17 +426,17 @@ def run(a):
 
     if a.date == "today":
         if not token:
-            sys.exit("UPSTOX_TOKEN is not set (needed for today's intraday candles).")
-        target, live = today, True
+            sys.exit("UPSTOX_TOKEN is not set.")
+        target, live, use_volume = today, True, True
     elif a.date == "latest":
         target = latest_session(up, uni, today)
         if target is None:
             sys.exit("Could not determine the latest session (probe request failed).")
-        live = False
+        live, use_volume = False, True
     else:
-        target, live = dt.date.fromisoformat(a.date), False
+        target, live, use_volume = dt.date.fromisoformat(a.date), False, False
 
-    frames, status, stats = scan(a, uni, up, target, live)
+    frames, status, stats = scan(a, uni, up, target, live, n500, fno, use_volume)
 
     # market closed / holiday -> fall back to the last session so the page is still useful
     if live and stats["usable"] == 0 and not up.auth_failed:
@@ -374,18 +447,18 @@ def run(a):
                 f"Last session ({last:%d %b %Y}) ka data dikha rahe hain.")
             print(banner)
             target, live = last, False
-            frames, status, stats = scan(a, uni, up, target, False)
+            frames, status, stats = scan(a, uni, up, target, False, n500, fno, True)
 
     defaults = {"minTurn": a.min_turnover_cr, "dryDays": a.dry_days, "dryAvg": a.dry_avg,
                 "dryPeak": a.dry_peak, "spikePrev": a.min_spike_prev, "spikeBase": a.min_spike,
-                "baseDays": a.base_days, "refresh": 60}
+                "baseDays": a.base_days, "priceMin": a.price_min, "refresh": 60}
     base_data = {"target": str(target), "live": live, "updated_text": updated_text,
-                 "generated_iso": now_ist.isoformat(), "floor_cr": a.floor_cr,
+                 "generated_iso": now_ist.isoformat(), "floor_cr": a.floor_cr, "price_min": a.price_min,
                  "defaults": defaults, "banner": banner, "scanned": stats["usable"],
                  "stocks": [], "notified": [], "status": status}
 
     if live and up.auth_failed and stats["usable"] == 0:
-        msg = ("UPSTOX_TOKEN reject ho gaya (expire ya intraday candles ke liye allowed nahi). "
+        msg = ("UPSTOX_TOKEN reject ho gaya (expire ya permission nahi). "
                "Naya access token bana ke GitHub secret update karo.")
         print(msg)
         base_data["error"] = msg
@@ -428,8 +501,12 @@ def run(a):
     })
     write_site(base_data)
 
+    pre = stats["pre"]
     funnel = [
-        f"Stocks in universe           : {len(uni)}",
+        f"Universe                     : {pre['universe']}",
+        f"Quotes received              : {pre['quoted']}",
+        f"Pass universe/price rule     : {pre['member']}  (Nifty 500 / F&O / price > {a.price_min:g})",
+        f"Candles fetched (day turnover >= {a.floor_cr:g} Cr): {pre['liquid']}",
         f"Usable data                  : {stats['usable']}",
         f"Opening turnover >= {a.floor_cr:g} Cr (floor): {stats['floor']}",
         f"Stocks sent to page          : {len(rows)}",
