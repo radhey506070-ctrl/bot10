@@ -100,6 +100,7 @@ input[type=number]{background:#0a1520;color:var(--txt);border:1px solid #3a5069;
 <script>
 (function(){
 const FALLBACK={minTurn:20,dryDays:2,dryAvg:0.5,dryPeak:0.6,spikePrev:5,spikeBase:0,baseDays:10,refresh:60,priceMin:100};
+const STALE_MIN=40;
 const KEY={cfg:'vs_cfg_v1',watch:'vs_watch_v1',alert:'vs_alert_v1'};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -195,8 +196,15 @@ function render(){
 
   const pb=document.querySelector('#gUni button[data-v="p"]');
   if(pb)pb.textContent='\u20B9'+CFG.priceMin+'+';
-  const live=!!DATA.live;
-  $('sub').innerHTML='<span class="dot'+(live?' live':'')+'"></span>'+(live?'LIVE price':'Last session')
+  // freshness: during market hours (Mon-Fri 09:30-15:45 IST) the data must be from today and < STALE_MIN old
+  const nowI=new Date(Date.now()+19800000);
+  const mins=nowI.getUTCHours()*60+nowI.getUTCMinutes(), dow=nowI.getUTCDay();
+  const mkt=dow>=1&&dow<=5&&mins>=570&&mins<=945;
+  const todayStr=nowI.toISOString().slice(0,10);
+  const ageMin=DATA.generated_iso?(Date.now()-Date.parse(DATA.generated_iso))/60000:0;
+  const stale=mkt&&(DATA.target!==todayStr||(!!DATA.live&&ageMin>STALE_MIN));
+  const live=!!DATA.live&&!stale&&DATA.target===todayStr;
+  $('sub').innerHTML='<span class="dot'+(live?' live':'')+'"></span>'+(live?'LIVE price':(stale?'STALE data':'Last session'))
     +' | Updated: '+esc(DATA.updated_text||'-')+(DATA.last_candle?' (last candle '+esc(DATA.last_candle)+')':'')
     +' | '+(DATA.scanned||0)+' stocks | '+allMatches.length+' match';
 
@@ -205,6 +213,10 @@ function render(){
   if(DATA.banner)b+='<div class="note">'+esc(DATA.banner)+'</div>';
   if(CFG.minTurn<(DATA.floor_cr||0))b+='<div class="note">Data floor '+DATA.floor_cr+' Cr hai, isliye '+DATA.floor_cr+' Cr se kam turnover wale stocks yahan nahi aayenge.</div>';
   if(CFG.priceMin<(DATA.price_min||0))b+='<div class="note">Nifty 500 / F&O ke bahar ke stocks sirf &#8377;'+DATA.price_min+' se upar hi data mein hain.</div>';
+  if(stale){
+    const ago=ageMin<90?Math.round(ageMin)+' minute':(ageMin/60).toFixed(1)+' ghante';
+    b+='<div class="note err">Data purana hai ('+ago+' pehle update hua, session '+esc(DATA.target||'-')+'). GitHub Actions ka naya run nahi chala ya fail hua. Actions tab check karo ya Run workflow dabao. (Aaj market holiday ho to ignore karo.)</div>';
+  }
   $('banner').innerHTML=b;
 
   if(!shown.length){
